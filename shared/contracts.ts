@@ -72,6 +72,17 @@ export const WorkspaceSummariesPayloadSchema = z.object({
 });
 export type WorkspaceSummariesPayload = z.infer<typeof WorkspaceSummariesPayloadSchema>;
 
+export const AgentSummaryPayloadSchema = z.object({
+  agentId: z.string(),
+  agent: AgentSummarySchema.nullable(),
+  paused: z.boolean(),
+  configured: z.boolean(),
+  enabled: z.boolean(),
+  liveFollow: z.boolean(),
+  model: z.string(),
+});
+export type AgentSummaryPayload = z.infer<typeof AgentSummaryPayloadSchema>;
+
 export const listWorkspaceSummariesRpc = defineRpc({
   name: "live_zh.list_workspace",
   input: z.object({
@@ -128,4 +139,12 @@ export const watchWorkspaceSummariesSub = defineSubscription({
     workspaceId: z.string(),
   }),
   event: WorkspaceSummariesPayloadSchema,
+});
+
+export const watchAgentSummarySub = defineSubscription({
+  name: "live_zh.watch_agent",
+  input: z.object({
+    agentId: z.string(),
+  }),
+  event: AgentSummaryPayloadSchema,
 });

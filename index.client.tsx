@@ -6,7 +6,7 @@ import { LiveZhSettingsScreen } from "./client/settings";
 const SETTINGS_ID = "settings";
 
 export default function contribute(client: PluginClientContext) {
-  const stopPills = contributePills(client);
+  const stopPills = contributePills(client, SETTINGS_ID);
 
   const stopPanel = client.addWorkspacePanel({
     id: PANEL_ID,

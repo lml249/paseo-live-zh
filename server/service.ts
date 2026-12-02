@@ -1,6 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type {
   AgentSummary,
+  AgentSummaryPayload,
   SummaryHistoryEntry,
   WorkspaceSummariesPayload,
 } from "../shared/contracts";
@@ -17,7 +18,7 @@ interface TrackedAgentMeta {
   lastActivityAt: number;
 }
 
-interface AgentRecord {
+export interface AgentRecord {
   summary: AgentSummary;
   lastFingerprint: string | null;
   inFlight: boolean;
@@ -27,6 +28,7 @@ interface AgentRecord {
   settleTimer?: ReturnType<typeof setTimeout>;
   pendingPermission: string | null;
   lastActivityAt: number;
+  localTouchedAt: number;
 }
 
 interface WorkspaceSubscriber {
@@ -35,7 +37,15 @@ interface WorkspaceSubscriber {
   signal: AbortSignal;
 }
 
+interface AgentSubscriber {
+  agentId: string;
+  push: (payload: AgentSummaryPayload) => Promise<void>;
+  signal: AbortSignal;
+}
+
 const MAX_HISTORY = 5;
+const MAX_AGENT_LIST_PAGES = 20;
+const AGENT_LIST_PAGE_LIMIT = 100;
 
 function isLoopbackUrl(baseUrl: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(baseUrl.trim());
@@ -62,6 +72,7 @@ export class LiveZhService {
   private paseo: PaseoApi | null = null;
   private readonly records = new Map<string, AgentRecord>();
   private readonly subscribers = new Set<WorkspaceSubscriber>();
+  private readonly agentSubscribers = new Set<AgentSubscriber>();
 
   setSettings(next: LiveZhSettingsValues): void {
     const prevInterval = this.settings.pollIntervalSec;
@@ -103,9 +114,10 @@ export class LiveZhService {
       rec.settleTimer = undefined;
     }
     this.subscribers.clear();
+    this.agentSubscribers.clear();
   }
 
-  private ensureRecord(meta: TrackedAgentMeta): AgentRecord {
+  private ensureRecord(meta: TrackedAgentMeta, touchLocal = true): AgentRecord {
     const existing = this.records.get(meta.agentId);
     const configured = isConfigured(this.settings);
     if (existing) {
@@ -114,6 +126,9 @@ export class LiveZhService {
       existing.summary.provider = meta.provider || existing.summary.provider;
       existing.summary.agentStatus = meta.status || existing.summary.agentStatus;
       existing.lastActivityAt = Math.max(existing.lastActivityAt, meta.lastActivityAt);
+      if (touchLocal) {
+        existing.localTouchedAt = Date.now();
+      }
       if (existing.summary.state === "unconfigured" && configured) {
         existing.summary.state = "idle";
         existing.summary.headline = defaultHeadline(meta.status, configured, this.settings.enabled, this.paused);
@@ -149,6 +164,7 @@ export class LiveZhService {
       queuedForce: false,
       pendingPermission: null,
       lastActivityAt: meta.lastActivityAt,
+      localTouchedAt: touchLocal ? Date.now() : 0,
     };
     this.records.set(meta.agentId, record);
     return record;
@@ -157,38 +173,72 @@ export class LiveZhService {
   async syncWorkspaceAgents(workspaceId: string, paseo: PaseoApi): Promise<void> {
     this.attachPaseo(paseo);
     try {
-      const result = await paseo.agents.list({
-        filter: { includeArchived: false },
-        page: { limit: 100 },
-      });
+      const syncStartedAt = Date.now();
       const activeIds = new Set<string>();
-      for (const entry of result.entries) {
-        const agent = entry.agent;
-        if (agent.background) continue;
-        if (agent.workspaceId !== workspaceId) continue;
-        activeIds.add(agent.id);
-        const rec = this.ensureRecord({
-          agentId: agent.id,
-          workspaceId: agent.workspaceId ?? null,
-          title: agent.title?.trim() || `${agent.provider} Agent`,
-          provider: agent.provider,
-          status: agent.status,
-          lastActivityAt: Date.parse(agent.updatedAt || agent.lastUserMessageAt || "") || Date.now(),
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      let pageCount = 0;
+      let complete = false;
+
+      while (pageCount < MAX_AGENT_LIST_PAGES) {
+        const result = await paseo.agents.list({
+          filter: { includeArchived: false },
+          page: cursor
+            ? { limit: AGENT_LIST_PAGE_LIMIT, cursor }
+            : { limit: AGENT_LIST_PAGE_LIMIT },
         });
-        if (agent.status === "running") {
-          this.startPolling(agent.id);
-          if (!rec.summary.updatedAt && !rec.inFlight && this.settings.enabled && !this.paused && isConfigured(this.settings)) {
-            void this.summarizeAgent(agent.id, "live", false, paseo);
+        pageCount += 1;
+
+        for (const entry of result.entries) {
+          const agent = entry.agent;
+          if (agent.background || agent.archivedAt) continue;
+          if (agent.workspaceId !== workspaceId) continue;
+          activeIds.add(agent.id);
+          const rec = this.ensureRecord(
+            {
+              agentId: agent.id,
+              workspaceId: agent.workspaceId ?? null,
+              title: agent.title?.trim() || `${agent.provider} Agent`,
+              provider: agent.provider,
+              status: agent.status,
+              lastActivityAt: Date.parse(agent.updatedAt || agent.lastUserMessageAt || "") || Date.now(),
+            },
+            false,
+          );
+          if (agent.status === "running") {
+            this.startPolling(agent.id);
+            if (!rec.summary.updatedAt && !rec.inFlight && this.settings.enabled && !this.paused && isConfigured(this.settings)) {
+              void this.summarizeAgent(agent.id, "live", false, paseo);
+            }
+          } else {
+            this.stopPolling(agent.id);
           }
-        } else {
-          this.stopPolling(agent.id);
         }
+
+        const hasMore = Boolean(result.pageInfo?.hasMore);
+        const nextCursor = result.pageInfo?.nextCursor ?? undefined;
+        if (!hasMore) {
+          complete = true;
+          break;
+        }
+        if (!nextCursor || seenCursors.has(nextCursor)) {
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
 
-      // Drop stale agents that disappeared from this workspace
-      for (const [id, rec] of this.records.entries()) {
-        if (rec.summary.workspaceId === workspaceId && !activeIds.has(id)) {
-          this.cleanupAgent(id);
+      // 仅在完整拉完所有页后才清理 stale agents，且保护翻页期间新启动/活跃或正在总结的会话
+      if (complete) {
+        for (const [id, rec] of this.records.entries()) {
+          if (
+            rec.summary.workspaceId === workspaceId &&
+            !activeIds.has(id) &&
+            rec.localTouchedAt < syncStartedAt &&
+            !rec.inFlight
+          ) {
+            this.cleanupAgent(id);
+          }
         }
       }
     } catch (error) {
@@ -196,9 +246,69 @@ export class LiveZhService {
     }
   }
 
+  async ensureAgentSynced(
+    agentId: string,
+    paseo: PaseoApi,
+    options?: { throwOnError?: boolean },
+  ): Promise<AgentRecord | null> {
+    this.attachPaseo(paseo);
+    try {
+      const refreshed = await paseo.agents.ref(agentId).refresh();
+      const agent = refreshed?.agent;
+      if (!agent || agent.background || Boolean(agent.archivedAt)) {
+        if (this.records.has(agentId)) {
+          this.cleanupAgent(agentId);
+        }
+        return null;
+      }
+
+      const rec = this.ensureRecord({
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        title: agent.title?.trim() || `${agent.provider} Agent`,
+        provider: agent.provider,
+        status: agent.status,
+        lastActivityAt: Date.parse(agent.updatedAt || agent.lastUserMessageAt || "") || Date.now(),
+      });
+      if (agent.status === "running") {
+        this.startPolling(agent.id);
+        if (!rec.summary.updatedAt && !rec.inFlight && this.settings.enabled && !this.paused && isConfigured(this.settings)) {
+          void this.summarizeAgent(agent.id, "live", false, paseo);
+        }
+      } else {
+        this.stopPolling(agent.id);
+      }
+      this.broadcastWorkspace(rec.summary.workspaceId);
+      return rec;
+    } catch (error) {
+      console.error(`[paseo-live-zh] ensureAgentSynced(${agentId}) failed:`, error);
+      if (options?.throwOnError) {
+        throw error;
+      }
+    }
+    return this.records.get(agentId) ?? null;
+  }
+
   async getWorkspacePayload(workspaceId: string, paseo: PaseoApi): Promise<WorkspaceSummariesPayload> {
     await this.syncWorkspaceAgents(workspaceId, paseo);
     return this.buildWorkspacePayload(workspaceId);
+  }
+
+  async getAgentPayload(agentId: string, paseo: PaseoApi): Promise<AgentSummaryPayload> {
+    await this.ensureAgentSynced(agentId, paseo);
+    return this.buildAgentPayload(agentId);
+  }
+
+  buildAgentPayload(agentId: string): AgentSummaryPayload {
+    return {
+      agentId,
+      agent: this.getAgentSummary(agentId),
+      paused: this.paused,
+      configured: isConfigured(this.settings),
+      enabled: this.settings.enabled,
+      liveFollow: this.settings.liveFollow,
+      model: this.settings.model,
+    };
   }
 
   buildWorkspacePayload(workspaceId: string): WorkspaceSummariesPayload {
@@ -237,6 +347,25 @@ export class LiveZhService {
     return remove;
   }
 
+  addAgentSubscriber(subscriber: AgentSubscriber): () => void {
+    this.agentSubscribers.add(subscriber);
+    const remove = () => {
+      this.agentSubscribers.delete(subscriber);
+    };
+    subscriber.signal.addEventListener("abort", remove, { once: true });
+    return remove;
+  }
+
+  private broadcastAgent(agentId: string): void {
+    if (this.stopped) return;
+    let payload: AgentSummaryPayload | null = null;
+    for (const sub of this.agentSubscribers) {
+      if (sub.agentId !== agentId || sub.signal.aborted) continue;
+      payload ??= this.buildAgentPayload(agentId);
+      void sub.push(payload).catch(() => undefined);
+    }
+  }
+
   private broadcastWorkspace(workspaceId: string | null): void {
     if (!workspaceId || this.stopped) return;
     const payload = this.buildWorkspacePayload(workspaceId);
@@ -246,13 +375,26 @@ export class LiveZhService {
     }
   }
 
+  private broadcastAgentAndWorkspace(agentId: string, workspaceId: string | null): void {
+    this.broadcastAgent(agentId);
+    this.broadcastWorkspace(workspaceId);
+  }
+
   private broadcastAllWorkspaces(): void {
-    const ids = new Set<string>();
+    const workspaceIds = new Set<string>();
     for (const sub of this.subscribers) {
-      if (!sub.signal.aborted) ids.add(sub.workspaceId);
+      if (!sub.signal.aborted) workspaceIds.add(sub.workspaceId);
     }
-    for (const id of ids) {
+    for (const id of workspaceIds) {
       this.broadcastWorkspace(id);
+    }
+
+    const agentIds = new Set<string>();
+    for (const sub of this.agentSubscribers) {
+      if (!sub.signal.aborted) agentIds.add(sub.agentId);
+    }
+    for (const id of agentIds) {
+      this.broadcastAgent(id);
     }
   }
 
@@ -274,7 +416,7 @@ export class LiveZhService {
       rec.settleTimer = undefined;
     }
     this.startPolling(agent.id);
-    this.broadcastWorkspace(rec.summary.workspaceId);
+    this.broadcastAgentAndWorkspace(agent.id, rec.summary.workspaceId);
 
     // Kick an initial live check after 2.5s so the user sees progress quickly
     if (this.settings.enabled && this.settings.liveFollow && !this.paused && isConfigured(this.settings)) {
@@ -307,7 +449,7 @@ export class LiveZhService {
       clearTimeout(rec.settleTimer);
       rec.settleTimer = undefined;
     }
-    this.broadcastWorkspace(rec.summary.workspaceId);
+    this.broadcastAgentAndWorkspace(agent.id, rec.summary.workspaceId);
 
     if (
       this.settings.enabled &&
@@ -341,7 +483,7 @@ export class LiveZhService {
     rec.pendingPermission = desc || request.name;
     rec.summary.needsAttention = `等待你批准操作：${rec.pendingPermission}`;
     rec.summary.headline = "等待你确认权限";
-    this.broadcastWorkspace(rec.summary.workspaceId);
+    this.broadcastAgentAndWorkspace(agent.id, rec.summary.workspaceId);
 
     if (this.settings.enabled && !this.paused && isConfigured(this.settings)) {
       void this.summarizeAgent(agent.id, "live", true, paseo);
@@ -351,11 +493,12 @@ export class LiveZhService {
   onPermissionAfter(agentId: string): void {
     const rec = this.records.get(agentId);
     if (!rec) return;
+    rec.localTouchedAt = Date.now();
     rec.pendingPermission = null;
     if (rec.summary.needsAttention.startsWith("等待你批准操作")) {
       rec.summary.needsAttention = "";
     }
-    this.broadcastWorkspace(rec.summary.workspaceId);
+    this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
   }
 
   cleanupAgent(agentId: string): void {
@@ -365,7 +508,7 @@ export class LiveZhService {
     this.stopPolling(agentId);
     if (rec.settleTimer) clearTimeout(rec.settleTimer);
     this.records.delete(agentId);
-    this.broadcastWorkspace(workspaceId);
+    this.broadcastAgentAndWorkspace(agentId, workspaceId);
   }
 
   private startPolling(agentId: string): void {
@@ -405,30 +548,30 @@ export class LiveZhService {
 
   async refreshAgent(agentId: string, force: boolean, paseo: PaseoApi): Promise<AgentSummary> {
     this.attachPaseo(paseo);
-    const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
+    const refreshed = await paseo.agents.ref(agentId).refresh();
     const agent = refreshed?.agent;
-    if (agent) {
-      this.ensureRecord({
-        agentId: agent.id,
-        workspaceId: agent.workspaceId ?? null,
-        title: agent.title?.trim() || `${agent.provider} Agent`,
-        provider: agent.provider,
-        status: agent.status,
-        lastActivityAt: Date.parse(agent.updatedAt || agent.lastUserMessageAt || "") || Date.now(),
-      });
-    } else if (!this.records.has(agentId)) {
-      this.ensureRecord({
-        agentId,
-        workspaceId: null,
-        title: "Agent",
-        provider: "unknown",
-        status: "idle",
-        lastActivityAt: Date.now(),
-      });
+    if (!agent || agent.background || Boolean(agent.archivedAt)) {
+      if (this.records.has(agentId)) {
+        this.cleanupAgent(agentId);
+      }
+      throw new Error("该会话已归档或不可用");
     }
 
+    this.ensureRecord({
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? null,
+      title: agent.title?.trim() || `${agent.provider} Agent`,
+      provider: agent.provider,
+      status: agent.status,
+      lastActivityAt: Date.parse(agent.updatedAt || agent.lastUserMessageAt || "") || Date.now(),
+    });
+
     await this.summarizeAgent(agentId, "manual", force, paseo);
-    return this.getAgentSummary(agentId)!;
+    const summary = this.getAgentSummary(agentId);
+    if (!summary) {
+      throw new Error("该会话已归档或不可用");
+    }
+    return summary;
   }
 
   private async summarizeAgent(
@@ -445,7 +588,7 @@ export class LiveZhService {
       rec.summary.state = "unconfigured";
       rec.summary.headline = "请先配置 API";
       rec.summary.currentAction = "打开插件设置填写 OpenAI 兼容 API Key 与模型名即可启用。";
-      this.broadcastWorkspace(rec.summary.workspaceId);
+      this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
       return;
     }
 
@@ -459,10 +602,15 @@ export class LiveZhService {
     }
 
     rec.inFlight = true;
+    rec.localTouchedAt = Date.now();
     try {
       // Refresh status so we stop polling if agent already finished
       const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
       if (refreshed?.agent) {
+        if (refreshed.agent.background || Boolean(refreshed.agent.archivedAt)) {
+          this.cleanupAgent(agentId);
+          return;
+        }
         rec.summary.agentStatus = refreshed.agent.status;
         rec.summary.agentTitle = refreshed.agent.title?.trim() || `${refreshed.agent.provider} Agent`;
         rec.summary.provider = refreshed.agent.provider;
@@ -483,7 +631,7 @@ export class LiveZhService {
         rec.summary.state = "idle";
         rec.summary.headline = "暂无对话记录";
         rec.summary.currentAction = "Agent 还没有产生输出步骤。";
-        this.broadcastWorkspace(rec.summary.workspaceId);
+        this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
         return;
       }
 
@@ -498,7 +646,7 @@ export class LiveZhService {
 
       rec.summary.state = "summarizing";
       rec.summary.error = null;
-      this.broadcastWorkspace(rec.summary.workspaceId);
+      this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
 
       const result = await summarizeTimelineWithLlm({
         settings: this.settings,
@@ -537,7 +685,7 @@ export class LiveZhService {
         }
       }
 
-      this.broadcastWorkspace(rec.summary.workspaceId);
+      this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`[paseo-live-zh] summarizeAgent(${agentId}) failed:`, msg);
@@ -546,7 +694,7 @@ export class LiveZhService {
       if (!rec.summary.updatedAt) {
         rec.summary.headline = "解说请求失败";
       }
-      this.broadcastWorkspace(rec.summary.workspaceId);
+      this.broadcastAgentAndWorkspace(agentId, rec.summary.workspaceId);
     } finally {
       rec.inFlight = false;
       const nextPhase = rec.queuedPhase;

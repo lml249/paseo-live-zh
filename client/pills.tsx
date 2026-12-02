@@ -1,4 +1,5 @@
 import type {
+  PluginButtonBehavior,
   PluginButtonIconProps,
   PluginButtonRegistration,
   PluginClientContext,
@@ -6,15 +7,26 @@ import type {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useSyncExternalStore } from "react";
+import { Platform } from "react-native";
 import { type AgentSummary, type WorkspaceSummariesPayload, watchWorkspaceSummariesSub } from "../shared/contracts";
+import { createLiveZhPillSheet } from "./pill-sheet";
+
+type PaseoAgentListResult = Awaited<ReturnType<PluginClientContext["paseo"]["agents"]["list"]>>;
 
 export const PANEL_ID = "live-zh";
 
-let focusedAgentId: string | null = null;
+export interface FocusedAgentEntry {
+  agentId: string;
+  seq: number;
+}
+
+const focusedByWorkspace = new Map<string, FocusedAgentEntry>();
+let focusSeq = 0;
 const focusListeners = new Set<() => void>();
 
-export function focusPanelAgent(agentId: string): void {
-  focusedAgentId = agentId;
+export function focusPanelAgent(workspaceId: string, agentId: string): void {
+  focusSeq += 1;
+  focusedByWorkspace.set(workspaceId, { agentId, seq: focusSeq });
   for (const listener of focusListeners) listener();
 }
 
@@ -25,8 +37,8 @@ export function subscribeFocusedAgent(listener: () => void): () => void {
   };
 }
 
-export function getFocusedAgent(): string | null {
-  return focusedAgentId;
+export function getFocusedAgent(workspaceId: string): FocusedAgentEntry | null {
+  return focusedByWorkspace.get(workspaceId) ?? null;
 }
 
 interface TrackedAgent {
@@ -42,14 +54,34 @@ interface PillState {
   pill: PluginButtonRegistration;
 }
 
-export function contributePills(client: PluginClientContext): () => void {
+type AgentUpdateEvent =
+  | { kind: "remove"; agentId: string }
+  | {
+      kind: "upsert";
+      agent: {
+        id: string;
+        workspaceId?: string | null;
+        background?: boolean;
+      };
+    };
+
+const MAX_AGENT_PAGES = 20;
+const AGENT_PAGE_LIMIT = 100;
+
+export function contributePills(client: PluginClientContext, settingsId = "settings"): () => void {
   let stopped = false;
+  let generation = 0;
+  let syncingSnapshot = false;
+  let bufferedUpdates: AgentUpdateEvent[] = [];
   let agents: TrackedAgent[] = [];
   const summariesByAgent = new Map<string, AgentSummary>();
   const workspaceMeta = new Map<string, { paused: boolean; configured: boolean; enabled: boolean }>();
   const workspaceSubs = new Map<string, PluginSubscriptionHandle>();
   const pills = new Map<string, PillState>();
   const iconListeners = new Set<() => void>();
+
+  const isMobileNative = Platform.OS !== "web";
+  const LiveZhPillSheet = createLiveZhPillSheet(() => client.openSettings(settingsId));
 
   const notifyIcons = () => {
     for (const listener of iconListeners) listener();
@@ -90,10 +122,10 @@ export function contributePills(client: PluginClientContext): () => void {
   const labelFor = (agentId: string, workspaceId: string): { label: string; title: string } => {
     const meta = workspaceMeta.get(workspaceId);
     const summary = summariesByAgent.get(agentId);
-    if (meta && !meta.enabled) return { label: "中文解说(关)", title: "打开实时中文解说面板" };
-    if (meta?.paused) return { label: "解说已暂停", title: "打开实时中文解说面板" };
+    if (meta && !meta.enabled) return { label: "中文解说(关)", title: "打开实时中文解说" };
+    if (meta?.paused) return { label: "解说已暂停", title: "打开实时中文解说" };
     if (meta && !meta.configured) return { label: "配置中文解说", title: "请先在设置中配置兼容 API" };
-    if (!summary) return { label: "中文解说", title: "打开实时中文解说面板" };
+    if (!summary) return { label: "中文解说", title: "打开实时中文解说" };
     if (summary.needsAttention) {
       const short = summary.needsAttention.length > 18 ? `${summary.needsAttention.slice(0, 17)}…` : summary.needsAttention;
       return { label: short, title: summary.needsAttention };
@@ -105,7 +137,7 @@ export function contributePills(client: PluginClientContext): () => void {
       const suffix = summary.state === "summarizing" ? "…" : "";
       return { label: `${summary.headline}${suffix}`, title: summary.currentAction || summary.headline };
     }
-    return { label: "中文解说", title: "打开实时中文解说面板" };
+    return { label: "中文解说", title: "打开实时中文解说" };
   };
 
   const publishPills = () => {
@@ -126,6 +158,19 @@ export function contributePills(client: PluginClientContext): () => void {
 
       const current = pills.get(agent.id);
       if (!current) {
+        const behavior: PluginButtonBehavior = isMobileNative
+          ? {
+              kind: "popover",
+              Content: LiveZhPillSheet,
+            }
+          : {
+              kind: "action",
+              onPress: () => {
+                focusPanelAgent(workspaceId, agent.id);
+                client.openPanel(PANEL_ID, { workspaceId, location: "explorer" });
+              },
+            };
+
         const pill = client.addComposerPill({
           id: "live-zh-status",
           workspaceId,
@@ -134,13 +179,7 @@ export function contributePills(client: PluginClientContext): () => void {
             title,
             label,
             icon: PillIcon,
-            behavior: {
-              kind: "action",
-              onPress: () => {
-                focusPanelAgent(agent.id);
-                client.openPanel(PANEL_ID, { workspaceId, location: "explorer" });
-              },
-            },
+            behavior,
           },
         });
         pills.set(agent.id, { workspaceId, label, title, pill });
@@ -206,58 +245,153 @@ export function contributePills(client: PluginClientContext): () => void {
     }
   };
 
+  const applyAgentUpdateToList = (list: TrackedAgent[], update: AgentUpdateEvent): TrackedAgent[] => {
+    const id = update.kind === "remove" ? update.agentId : update.agent.id;
+    const next = list.filter((item) => item.id !== id);
+    if (update.kind !== "remove") {
+      next.push({
+        id: update.agent.id,
+        workspaceId: update.agent.workspaceId ?? null,
+        background: update.agent.background,
+      });
+    }
+    return next;
+  };
+
+  const hydrateFromFirstPage = async (firstPage: PaseoAgentListResult, expectedGen: number) => {
+    syncingSnapshot = true;
+    bufferedUpdates = [];
+
+    const byId = new Map<string, TrackedAgent>();
+    const addEntries = (entries: PaseoAgentListResult["entries"]) => {
+      for (const { agent } of entries) {
+        byId.set(agent.id, {
+          id: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          background: agent.background,
+        });
+      }
+    };
+
+    addEntries(firstPage.entries);
+
+    const seenCursors = new Set<string>();
+    let hasMore = Boolean(firstPage.pageInfo?.hasMore);
+    let cursor = firstPage.pageInfo?.nextCursor ?? undefined;
+    let pageCount = 1;
+    let complete = !hasMore;
+
+    while (hasMore && cursor && pageCount < MAX_AGENT_PAGES) {
+      if (seenCursors.has(cursor)) {
+        complete = false;
+        break;
+      }
+      seenCursors.add(cursor);
+
+      let nextPage: PaseoAgentListResult;
+      try {
+        nextPage = await client.paseo.agents.list({
+          filter: { includeArchived: false },
+          page: { limit: AGENT_PAGE_LIMIT, cursor },
+        });
+      } catch {
+        if (!stopped && expectedGen === generation) {
+          syncingSnapshot = false;
+          bufferedUpdates = [];
+          scheduleRetry();
+        }
+        return;
+      }
+
+      if (stopped || expectedGen !== generation) return;
+      pageCount += 1;
+      addEntries(nextPage.entries);
+      hasMore = Boolean(nextPage.pageInfo?.hasMore);
+      cursor = nextPage.pageInfo?.nextCursor ?? undefined;
+      if (!hasMore) {
+        complete = true;
+      }
+    }
+
+    if (stopped || expectedGen !== generation) return;
+
+    let merged: TrackedAgent[];
+    if (complete) {
+      merged = Array.from(byId.values());
+    } else {
+      // 未拉全（达到分页上限或游标异常）时，保留既有列表中的其余条目，避免误删尾页胶囊
+      const combined = new Map<string, TrackedAgent>();
+      for (const existing of agents) {
+        combined.set(existing.id, existing);
+      }
+      for (const [id, item] of byId.entries()) {
+        combined.set(id, item);
+      }
+      merged = Array.from(combined.values());
+    }
+
+    for (const update of bufferedUpdates) {
+      merged = applyAgentUpdateToList(merged, update);
+    }
+    bufferedUpdates = [];
+    syncingSnapshot = false;
+    agents = merged;
+    reconcileWorkspaceSubscriptions();
+    publishPills();
+  };
+
   let releaseAgentSub: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const scheduleRetry = () => {
+    if (stopped) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      void startWatchingAgents();
+    }, 3_000);
+  };
+
   const startWatchingAgents = async () => {
+    if (stopped) return;
+    releaseAgentSub?.();
+    releaseAgentSub = undefined;
+
+    const myGen = ++generation;
     try {
       const result = await client.paseo.agents.list({
         subscribe: {},
         filter: { includeArchived: false },
-        page: { limit: 100 },
+        page: { limit: AGENT_PAGE_LIMIT },
       });
-      if (stopped) {
+      if (stopped || myGen !== generation) {
         void result.subscription?.release().catch(() => undefined);
         return;
       }
-      agents = result.entries.map(({ agent }) => ({
-        id: agent.id,
-        workspaceId: agent.workspaceId ?? null,
-        background: agent.background,
-      }));
-      reconcileWorkspaceSubscriptions();
-      publishPills();
 
+      let receivedSnapshot = false;
       const sub = result.subscription;
       if (sub) {
         const unsub = sub.subscribe({
           snapshot: (snap) => {
             if (stopped) return;
-            agents = snap.entries.map(({ agent }) => ({
-              id: agent.id,
-              workspaceId: agent.workspaceId ?? null,
-              background: agent.background,
-            }));
-            reconcileWorkspaceSubscriptions();
-            publishPills();
+            receivedSnapshot = true;
+            const snapGen = ++generation;
+            void hydrateFromFirstPage(snap, snapGen);
           },
           update: (message) => {
             if (stopped || message.type !== "agent_update") return;
-            const update = message.payload;
-            const id = update.kind === "remove" ? update.agentId : update.agent.id;
-            agents = agents.filter((item) => item.id !== id);
-            if (update.kind !== "remove") {
-              agents.push({
-                id: update.agent.id,
-                workspaceId: update.agent.workspaceId ?? null,
-                background: update.agent.background,
-              });
+            const update = message.payload as AgentUpdateEvent;
+            if (syncingSnapshot) {
+              bufferedUpdates.push(update);
+              return;
             }
+            agents = applyAgentUpdateToList(agents, update);
             reconcileWorkspaceSubscriptions();
             publishPills();
           },
           error: () => {
-            if (!stopped) retryTimer = setTimeout(() => void startWatchingAgents(), 3_000);
+            scheduleRetry();
           },
         });
         releaseAgentSub = () => {
@@ -265,8 +399,12 @@ export function contributePills(client: PluginClientContext): () => void {
           void sub.release().catch(() => undefined);
         };
       }
+
+      if (!receivedSnapshot) {
+        await hydrateFromFirstPage(result, myGen);
+      }
     } catch {
-      if (!stopped) retryTimer = setTimeout(() => void startWatchingAgents(), 3_000);
+      scheduleRetry();
     }
   };
 
@@ -274,12 +412,21 @@ export function contributePills(client: PluginClientContext): () => void {
 
   return () => {
     stopped = true;
-    if (retryTimer) clearTimeout(retryTimer);
+    generation += 1;
+    syncingSnapshot = false;
+    bufferedUpdates = [];
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     releaseAgentSub?.();
+    releaseAgentSub = undefined;
     for (const handle of workspaceSubs.values()) handle();
     workspaceSubs.clear();
     for (const entry of pills.values()) entry.pill.remove();
     pills.clear();
+    summariesByAgent.clear();
+    workspaceMeta.clear();
     iconListeners.clear();
   };
 }

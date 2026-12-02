@@ -5,6 +5,7 @@ import {
   refreshAgentSummaryRpc,
   testConnectionRpc,
   togglePausedRpc,
+  watchAgentSummarySub,
   watchWorkspaceSummariesSub,
 } from "./shared/contracts";
 import { liveZhSettings } from "./shared/settings";
@@ -56,6 +57,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getAgentSummaryRpc, async ({ agentId }, { paseo }) => {
     service.attachPaseo(paseo);
+    if (!service.getAgentSummary(agentId)) {
+      await service.ensureAgentSynced(agentId, paseo, { throwOnError: true });
+    }
     return service.getAgentSummary(agentId);
   });
 
@@ -88,6 +92,26 @@ export default function contribute(server: PluginServerContext) {
       })
       .catch((error: unknown) => {
         console.error("[paseo-live-zh] initial workspace push failed:", error);
+      });
+  });
+
+  server.handle(watchAgentSummarySub, ({ agentId }, context) => {
+    service.attachPaseo(context.paseo);
+    service.addAgentSubscriber({
+      agentId,
+      push: context.push,
+      signal: context.signal,
+    });
+    void service
+      .getAgentPayload(agentId, context.paseo)
+      .then((payload) => {
+        if (!context.signal.aborted) {
+          return context.push(payload);
+        }
+        return undefined;
+      })
+      .catch((error: unknown) => {
+        console.error("[paseo-live-zh] initial agent push failed:", error);
       });
   });
 

@@ -1,126 +1,180 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AgentSummary,
-  type SummaryStepIcon,
   type WorkspaceSummariesPayload,
+  getAgentSummaryRpc,
   listWorkspaceSummariesRpc,
   refreshAgentSummaryRpc,
   togglePausedRpc,
   watchWorkspaceSummariesSub,
 } from "../shared/contracts";
 import { getFocusedAgent, subscribeFocusedAgent } from "./pills";
+import { LiveZhSummaryView } from "./summary-view";
 
 interface LiveZhPanelProps extends PluginWorkspacePanelProps {
   openSettings: () => void;
 }
 
-function iconForStep(kind: SummaryStepIcon): string {
-  switch (kind) {
-    case "read":
-      return "FileText";
-    case "edit":
-      return "Pencil";
-    case "shell":
-      return "Terminal";
-    case "search":
-      return "Search";
-    case "think":
-      return "Brain";
-    case "reply":
-      return "MessageSquare";
-    case "warn":
-      return "AlertTriangle";
-    default:
-      return "Sparkles";
-  }
-}
+type SelectedAgentStatus = "idle" | "loading" | "missing" | "error";
 
-function formatRelativeTime(iso: string | null, nowMs: number): string {
-  if (!iso) return "尚未更新";
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "刚刚";
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 5) return "刚刚";
-  if (diffSec < 60) return `${diffSec}秒前`;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}分钟前`;
-  return `${Math.floor(mins / 60)}小时前`;
-}
-
-function statusBadge(summary: AgentSummary): {
-  text: string;
-  tone: "accent" | "success" | "warning" | "danger" | "muted";
-} {
-  if (summary.needsAttention) return { text: "需要关注", tone: "warning" };
-  if (summary.state === "summarizing") return { text: "总结中…", tone: "accent" };
-  if (summary.state === "error") return { text: "请求失败", tone: "danger" };
-  if (summary.agentStatus === "running") return { text: "运行追更中", tone: "accent" };
-  if (summary.agentStatus === "error") return { text: "Agent 报错", tone: "danger" };
-  if (summary.state === "ready") return { text: "本轮已完成", tone: "success" };
-  return { text: "待机", tone: "muted" };
-}
-
-export function LiveZhPanel({ workspaceId, theme, openSettings }: LiveZhPanelProps) {
+export function LiveZhPanel({ workspaceId, theme, layout, openSettings }: LiveZhPanelProps) {
   const { colors } = theme;
+  const compact = layout.compact;
   const toast = useToast();
   const listWorkspace = useRpc(listWorkspaceSummariesRpc);
+  const getAgentSummary = useRpc(getAgentSummaryRpc);
   const refreshAgent = useRpc(refreshAgentSummaryRpc);
   const togglePaused = useRpc(togglePausedRpc);
 
   const [payload, setPayload] = useState<WorkspaceSummariesPayload | null>(null);
-  useSubscription(watchWorkspaceSummariesSub, { workspaceId }, (event) => {
-    setPayload(event);
-  });
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(
+    () => getFocusedAgent(workspaceId)?.agentId ?? null,
+  );
+  const [fallbackAgent, setFallbackAgent] = useState<AgentSummary | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(true);
+  const [selectedAgentStatus, setSelectedAgentStatus] = useState<SelectedAgentStatus>("idle");
+  const [retryNonce, setRetryNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastFocusSeqRef = useRef<number>(getFocusedAgent(workspaceId)?.seq ?? 0);
+  const latestSelectionRef = useRef({ workspaceId, selectedAgentId });
+  latestSelectionRef.current = { workspaceId, selectedAgentId };
 
-  const focusedFromPill = useSyncExternalStore(subscribeFocusedAgent, getFocusedAgent);
+  const getWorkspaceFocus = useCallback(() => getFocusedAgent(workspaceId), [workspaceId]);
+  const focusedFromPill = useSyncExternalStore(subscribeFocusedAgent, getWorkspaceFocus);
 
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => clearInterval(timer);
-  }, []);
+  useSubscription(watchWorkspaceSummariesSub, { workspaceId }, (event) => {
+    if (event.workspaceId !== workspaceId) return;
+    setPayload(event);
+    setLoadingWorkspace(false);
+  });
 
+  // 切换 workspaceId 时立即重置选中态与兜底态，避免跨工作区串台
   useEffect(() => {
     let active = true;
+    const initialFocus = getFocusedAgent(workspaceId);
+    lastFocusSeqRef.current = initialFocus?.seq ?? 0;
+    setSelectedAgentId(initialFocus?.agentId ?? null);
+    setFallbackAgent(null);
+    setSelectedAgentStatus("idle");
+    setLoadingWorkspace(true);
+
     void listWorkspace({ workspaceId })
       .then((res) => {
-        if (active) setPayload((prev) => prev ?? res);
+        if (!active || res.workspaceId !== workspaceId) return;
+        setPayload((prev) => (prev && prev.workspaceId === workspaceId ? prev : res));
+        setLoadingWorkspace(false);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (active) setLoadingWorkspace(false);
+      });
+
     return () => {
       active = false;
     };
   }, [workspaceId, listWorkspace]);
 
-  const agents = payload?.agents ?? [];
-
+  // 仅响应当前 workspaceId 的新焦点事件
   useEffect(() => {
-    if (focusedFromPill && agents.some((a) => a.agentId === focusedFromPill)) {
-      setSelectedAgentId(focusedFromPill);
+    if (!focusedFromPill) return;
+    if (focusedFromPill.seq !== lastFocusSeqRef.current) {
+      lastFocusSeqRef.current = focusedFromPill.seq;
+      setSelectedAgentId(focusedFromPill.agentId);
+      setFallbackAgent((prev) =>
+        prev &&
+        prev.agentId === focusedFromPill.agentId &&
+        (prev.workspaceId === workspaceId || prev.workspaceId === null)
+          ? prev
+          : null,
+      );
+      setSelectedAgentStatus("idle");
     }
-  }, [focusedFromPill, agents]);
+  }, [focusedFromPill, workspaceId]);
+
+  const currentPayload = payload?.workspaceId === workspaceId ? payload : null;
+  const agents = currentPayload?.agents ?? [];
+
+  const selectedInList = useMemo(
+    () => (selectedAgentId ? agents.find((a) => a.agentId === selectedAgentId) ?? null : null),
+    [agents, selectedAgentId],
+  );
+
+  const validFallbackAgent = useMemo(() => {
+    if (!selectedAgentId || !fallbackAgent) return null;
+    if (fallbackAgent.agentId !== selectedAgentId) return null;
+    if (fallbackAgent.workspaceId !== workspaceId && fallbackAgent.workspaceId !== null) return null;
+    return fallbackAgent;
+  }, [fallbackAgent, selectedAgentId, workspaceId]);
+
+  // 若选中的 Agent 尚未出现在工作区列表中，主动拉取单 Agent 触发服务端同步；
+  // 返回 null 或报错时绝不清空 selectedAgentId，也不自动回退到旧对话
+  useEffect(() => {
+    if (!selectedAgentId || selectedInList) {
+      setSelectedAgentStatus("idle");
+      return;
+    }
+
+    let active = true;
+    setSelectedAgentStatus("loading");
+    void getAgentSummary({ agentId: selectedAgentId })
+      .then((res) => {
+        if (!active) return;
+        if (res && res.agentId === selectedAgentId && (res.workspaceId === workspaceId || res.workspaceId === null)) {
+          setFallbackAgent(res);
+          setSelectedAgentStatus("idle");
+        } else {
+          setFallbackAgent(null);
+          setSelectedAgentStatus("missing");
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setFallbackAgent(null);
+        setSelectedAgentStatus("error");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedAgentId, selectedInList, workspaceId, getAgentSummary, retryNonce]);
 
   const activeAgent = useMemo(() => {
-    if (agents.length === 0) return null;
     if (selectedAgentId) {
-      const found = agents.find((a) => a.agentId === selectedAgentId);
-      if (found) return found;
+      if (selectedInList) return selectedInList;
+      if (validFallbackAgent) return validFallbackAgent;
+      // 指定目标会话不存在、出错或加载中时，绝不静默回退到其他旧对话
+      return null;
     }
+    if (agents.length === 0) return null;
     return agents.find((a) => a.agentStatus === "running") ?? agents[0];
-  }, [agents, selectedAgentId]);
+  }, [agents, selectedAgentId, selectedInList, validFallbackAgent]);
+
+  const targetAgentId = activeAgent
+    ? activeAgent.agentId
+    : selectedAgentId && selectedAgentStatus === "error"
+      ? selectedAgentId
+      : null;
 
   const handleRefresh = async () => {
-    if (!activeAgent || refreshing) return;
+    if (!targetAgentId || refreshing) return;
+    const reqWorkspaceId = workspaceId;
+    const reqAgentId = targetAgentId;
     setRefreshing(true);
     try {
-      await refreshAgent({ agentId: activeAgent.agentId, force: true });
+      const updated = await refreshAgent({ agentId: reqAgentId, force: true });
+      const latest = latestSelectionRef.current;
+      if (
+        latest.workspaceId === reqWorkspaceId &&
+        latest.selectedAgentId === reqAgentId &&
+        updated.agentId === reqAgentId &&
+        (updated.workspaceId === reqWorkspaceId || updated.workspaceId === null)
+      ) {
+        setFallbackAgent(updated);
+        setSelectedAgentStatus("idle");
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "刷新失败");
     } finally {
@@ -137,39 +191,85 @@ export function LiveZhPanel({ workspaceId, theme, openSettings }: LiveZhPanelPro
     }
   };
 
-  const handleCopySummary = async () => {
-    if (!activeAgent) return;
-    const lines = [
-      `【${activeAgent.headline}】`,
-      activeAgent.currentAction,
-      ...activeAgent.steps.map((s, i) => `${i + 1}. ${s.text}`),
-      activeAgent.takeaway ? `结论：${activeAgent.takeaway}` : "",
-      activeAgent.needsAttention ? `需关注：${activeAgent.needsAttention}` : "",
-    ].filter(Boolean);
-    try {
-      await copyText(lines.join("\n"));
-      toast.show("已复制中文摘要", { variant: "success" });
-    } catch {
-      toast.error("复制失败");
-    }
+  const handleSwitchToOtherActive = () => {
+    setSelectedAgentId(null);
+    setFallbackAgent(null);
+    setSelectedAgentStatus("idle");
   };
 
-  const toneColor = (tone: "accent" | "success" | "warning" | "danger" | "muted") => {
-    if (tone === "accent") return colors.accent;
-    if (tone === "success") return colors.statusSuccess;
-    if (tone === "warning") return colors.statusWarning;
-    if (tone === "danger") return colors.statusDanger;
-    return colors.foregroundMuted;
-  };
+  const showMissingOrErrorActions =
+    Boolean(selectedAgentId) &&
+    !activeAgent &&
+    (selectedAgentStatus === "missing" || selectedAgentStatus === "error");
 
-  const cardStyle = {
-    padding: 13,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface1,
-    gap: 8,
-  } as const;
+  const emptyTitle =
+    selectedAgentId && selectedAgentStatus === "missing"
+      ? "当前指定的会话暂不可用或已归档"
+      : selectedAgentId && selectedAgentStatus === "error"
+        ? "当前会话解说加载失败"
+        : "当前工作区暂无活跃 Agent";
+
+  const emptyDescription =
+    selectedAgentId && selectedAgentStatus === "missing"
+      ? "该会话可能已归档、关闭或不属于当前工作区。你可以手动切换到其他活跃会话。"
+      : selectedAgentId && selectedAgentStatus === "error"
+        ? "同步当前会话解说时出错，请点击下方重试，或切换到其他活跃会话。"
+        : "在左侧发起对话后，这里会自动实时翻译并总结 Agent 最近几步的工作内容。";
+
+  const showAgentChips = agents.length > 1 || (Boolean(selectedAgentId) && !selectedInList && agents.length > 0);
+
+  const renderAgentChips = () =>
+    agents.map((agent) => {
+      const selected = activeAgent?.agentId === agent.agentId;
+      return (
+        <Pressable
+          key={agent.agentId}
+          accessibilityRole="button"
+          hitSlop={4}
+          onPress={() => {
+            setSelectedAgentId(agent.agentId);
+            setFallbackAgent(null);
+            setSelectedAgentStatus("idle");
+          }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: compact ? 10 : 9,
+            paddingVertical: compact ? 7 : 5,
+            minHeight: compact ? 34 : undefined,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: selected ? colors.accent : colors.border,
+            backgroundColor: selected ? colors.surface2 : colors.surface1,
+            maxWidth: compact ? 170 : 190,
+          }}
+        >
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: agent.needsAttention
+                ? colors.statusWarning
+                : agent.agentStatus === "running"
+                  ? colors.statusSuccess
+                  : colors.foregroundMuted,
+            }}
+          />
+          <Text
+            style={{
+              color: selected ? colors.foreground : colors.foregroundMuted,
+              fontSize: 12,
+              fontWeight: selected ? "600" : "400",
+            }}
+            numberOfLines={1}
+          >
+            {agent.agentTitle}
+          </Text>
+        </Pressable>
+      );
+    });
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
@@ -178,48 +278,53 @@ export function LiveZhPanel({ workspaceId, theme, openSettings }: LiveZhPanelPro
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          paddingHorizontal: 14,
-          paddingVertical: 10,
+          gap: 8,
+          paddingHorizontal: compact ? 10 : 14,
+          paddingVertical: compact ? 8 : 10,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
           backgroundColor: colors.surface1,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 6 : 8, flexShrink: 1, minWidth: 0 }}>
           <Icon name="Languages" size={16} color={colors.accent} />
-          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }} numberOfLines={1}>
+          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
             实时中文解说
           </Text>
-          {payload?.paused ? (
+          {currentPayload?.paused ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999, backgroundColor: colors.surface2 }}>
               <Text style={{ color: colors.statusWarning, fontSize: 11, fontWeight: "500" }}>已暂停</Text>
             </View>
-          ) : payload?.liveFollow ? (
+          ) : currentPayload?.liveFollow ? (
             <View
               style={{
                 width: 7,
                 height: 7,
                 borderRadius: 4,
-                backgroundColor: payload.configured && payload.enabled ? colors.statusSuccess : colors.statusWarning,
+                backgroundColor:
+                  currentPayload.configured && currentPayload.enabled ? colors.statusSuccess : colors.statusWarning,
               }}
             />
           ) : null}
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="立即刷新中文总结"
+            hitSlop={4}
             onPress={() => void handleRefresh()}
-            disabled={!activeAgent || refreshing}
+            disabled={!targetAgentId || refreshing}
             style={{
-              paddingHorizontal: 8,
-              paddingVertical: 5,
+              paddingHorizontal: compact ? 10 : 8,
+              paddingVertical: compact ? 6 : 5,
+              minHeight: compact ? 34 : undefined,
               borderRadius: 6,
               backgroundColor: colors.surface2,
-              opacity: !activeAgent || refreshing ? 0.5 : 1,
+              opacity: !targetAgentId || refreshing ? 0.5 : 1,
               flexDirection: "row",
               alignItems: "center",
+              justifyContent: "center",
               gap: 4,
             }}
           >
@@ -229,275 +334,124 @@ export function LiveZhPanel({ workspaceId, theme, openSettings }: LiveZhPanelPro
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={payload?.paused ? "恢复追更" : "暂停追更"}
+            accessibilityLabel={currentPayload?.paused ? "恢复追更" : "暂停追更"}
+            hitSlop={4}
             onPress={() => void handleTogglePause()}
-            style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface2 }}
+            style={{
+              padding: compact ? 8 : 6,
+              minWidth: compact ? 34 : undefined,
+              minHeight: compact ? 34 : undefined,
+              borderRadius: 6,
+              backgroundColor: colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
           >
             <Icon
-              name={payload?.paused ? "Play" : "Pause"}
+              name={currentPayload?.paused ? "Play" : "Pause"}
               size={13}
-              color={payload?.paused ? colors.statusWarning : colors.foregroundMuted}
+              color={currentPayload?.paused ? colors.statusWarning : colors.foregroundMuted}
             />
           </Pressable>
 
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="打开设置"
+            hitSlop={4}
             onPress={openSettings}
-            style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface2 }}
+            style={{
+              padding: compact ? 8 : 6,
+              minWidth: compact ? 34 : undefined,
+              minHeight: compact ? 34 : undefined,
+              borderRadius: 6,
+              backgroundColor: colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
           >
             <Icon name="Settings" size={13} color={colors.foregroundMuted} />
           </Pressable>
         </View>
       </View>
 
-      {payload && (!payload.configured || !payload.enabled) ? (
-        <View style={{ ...cardStyle, margin: 12 }}>
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            {!payload.enabled ? "实时中文解说已关闭" : "还没有配置兼容 API"}
-          </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-            {!payload.enabled
-              ? "你可以在插件设置中重新开启自动追更。"
-              : "请打开插件设置填写 OpenAI 兼容 API 地址、API Key 和模型名。"}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={openSettings}
-            style={{
-              alignSelf: "flex-start",
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: colors.accent,
-            }}
-          >
-            <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>前往设置</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      {agents.length > 1 ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
-          {agents.map((agent) => {
-            const selected = activeAgent?.agentId === agent.agentId;
-            return (
-              <Pressable
-                key={agent.agentId}
-                accessibilityRole="button"
-                onPress={() => setSelectedAgentId(agent.agentId)}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 9,
-                  paddingVertical: 5,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: selected ? colors.accent : colors.border,
-                  backgroundColor: selected ? colors.surface2 : colors.surface1,
-                  maxWidth: 190,
-                }}
-              >
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    backgroundColor: agent.needsAttention
-                      ? colors.statusWarning
-                      : agent.agentStatus === "running"
-                        ? colors.statusSuccess
-                        : colors.foregroundMuted,
-                  }}
-                />
-                <Text
-                  style={{
-                    color: selected ? colors.foreground : colors.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: selected ? "600" : "400",
-                  }}
-                  numberOfLines={1}
-                >
-                  {agent.agentTitle}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
-
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 12, paddingBottom: 28 }}>
-        {!activeAgent ? (
-          <View style={{ ...cardStyle, padding: 20, alignItems: "center" }}>
-            <Icon name="Languages" size={24} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>当前工作区暂无活跃 Agent</Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center", lineHeight: 18 }}>
-              在左侧发起对话后，这里会自动实时翻译并总结 Agent 最近几步的工作内容。
-            </Text>
+      {showAgentChips ? (
+        compact ? (
+          <View style={{ paddingTop: 8, paddingBottom: 4 }}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ paddingHorizontal: 10, gap: 6, alignItems: "center" }}
+            >
+              {renderAgentChips()}
+            </ScrollView>
           </View>
         ) : (
-          <>
-            {activeAgent.needsAttention ? (
-              <View style={{ ...cardStyle, borderColor: colors.statusWarning }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-                  <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "600" }}>需要你关注 / 确认</Text>
-                </View>
-                <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>{activeAgent.needsAttention}</Text>
-              </View>
-            ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+            {renderAgentChips()}
+          </View>
+        )
+      ) : null}
 
-            <View style={cardStyle}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                  <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: colors.surface2 }}>
-                    <Text style={{ color: toneColor(statusBadge(activeAgent).tone), fontSize: 11, fontWeight: "600" }}>
-                      {statusBadge(activeAgent).text}
-                    </Text>
-                  </View>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
-                    {activeAgent.provider}
-                  </Text>
-                </View>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                  {formatRelativeTime(activeAgent.updatedAt, nowMs)}
-                  {activeAgent.latencyMs ? ` · ${(activeAgent.latencyMs / 1000).toFixed(1)}s` : ""}
-                </Text>
-              </View>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ padding: compact ? 10 : 12, paddingBottom: 28, gap: 12 }}
+      >
+        <LiveZhSummaryView
+          summary={activeAgent}
+          theme={theme}
+          compact={compact}
+          configured={currentPayload?.configured ?? true}
+          enabled={currentPayload?.enabled ?? true}
+          model={currentPayload?.model}
+          loading={loadingWorkspace || selectedAgentStatus === "loading"}
+          emptyTitle={emptyTitle}
+          emptyDescription={emptyDescription}
+          surface="panel"
+          onOpenSettings={openSettings}
+        />
 
-              <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "700", lineHeight: 22 }}>
-                {activeAgent.headline}
+        {showMissingOrErrorActions ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={selectedAgentStatus === "error" ? "重试加载当前会话解说" : "重新检查当前会话状态"}
+              hitSlop={6}
+              onPress={() => setRetryNonce((n) => n + 1)}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                minHeight: compact ? 36 : undefined,
+                borderRadius: 8,
+                backgroundColor: colors.accent,
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                {selectedAgentStatus === "error" ? "重试加载" : "重新检查"}
               </Text>
-
-              {activeAgent.currentAction ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-                  {activeAgent.currentAction}
-                </Text>
-              ) : null}
-
-              {activeAgent.error ? (
-                <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface2 }}>
-                  <Text style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 17 }}>错误：{activeAgent.error}</Text>
-                </View>
-              ) : null}
-            </View>
-
-            <View style={{ ...cardStyle, gap: 10 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>最近几步（中文大白话）</Text>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                  {activeAgent.steps.length > 0 ? `共 ${activeAgent.steps.length} 步` : "暂无"}
-                </Text>
-              </View>
-
-              {activeAgent.steps.length === 0 ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-                  还没有可展示的步骤。点击右上角「刷新」可立即分析当前对话。
-                </Text>
-              ) : (
-                <View style={{ gap: 9 }}>
-                  {activeAgent.steps.map((step, idx) => {
-                    const stepColor =
-                      step.status === "failed"
-                        ? colors.statusDanger
-                        : step.status === "running"
-                          ? colors.accent
-                          : colors.statusSuccess;
-                    return (
-                      <View key={`${idx}-${step.text.slice(0, 16)}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                        <View
-                          style={{
-                            width: 22,
-                            height: 22,
-                            borderRadius: 6,
-                            backgroundColor: colors.surface2,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            marginTop: 1,
-                          }}
-                        >
-                          <Icon name={iconForStep(step.icon)} size={12} color={stepColor} />
-                        </View>
-                        <View style={{ flex: 1, gap: 2 }}>
-                          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>{step.text}</Text>
-                          {step.status === "running" ? (
-                            <Text style={{ color: colors.accent, fontSize: 11 }}>正在执行…</Text>
-                          ) : step.status === "failed" ? (
-                            <Text style={{ color: colors.statusDanger, fontSize: 11 }}>该步出错</Text>
-                          ) : null}
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
-            </View>
-
-            {activeAgent.takeaway ? (
-              <View style={cardStyle}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>阶段进展 / 结论</Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => void handleCopySummary()}
-                    style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2, paddingHorizontal: 6 }}
-                  >
-                    <Icon name="Copy" size={12} color={colors.foregroundMuted} />
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>复制</Text>
-                  </Pressable>
-                </View>
-                <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>{activeAgent.takeaway}</Text>
-              </View>
+            </Pressable>
+            {agents.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="切换到其他活跃会话"
+                hitSlop={6}
+                onPress={handleSwitchToOtherActive}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  minHeight: compact ? 36 : undefined,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>切换到其他活跃会话</Text>
+              </Pressable>
             ) : null}
-
-            {activeAgent.history.length > 0 ? (
-              <View style={cardStyle}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setShowHistory((v) => !v)}
-                  style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
-                >
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                    历史回合小结（最近 {activeAgent.history.length} 条）
-                  </Text>
-                  <Icon name={showHistory ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
-                </Pressable>
-                {showHistory ? (
-                  <View style={{ gap: 10, marginTop: 2 }}>
-                    {activeAgent.history.map((item, idx) => (
-                      <View
-                        key={`${item.updatedAt}-${idx}`}
-                        style={{
-                          paddingTop: idx === 0 ? 0 : 8,
-                          borderTopWidth: idx === 0 ? 0 : 1,
-                          borderTopColor: colors.border,
-                          gap: 3,
-                        }}
-                      >
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                          <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}>
-                            {item.headline}
-                          </Text>
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                            {formatRelativeTime(item.updatedAt, nowMs)}
-                          </Text>
-                        </View>
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{item.takeaway}</Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
-
-            {payload?.model ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, textAlign: "center", marginTop: 4 }}>
-                当前解说模型：{payload.model}
-              </Text>
-            ) : null}
-          </>
-        )}
+          </View>
+        ) : null}
       </ScrollView>
     </View>
   );
