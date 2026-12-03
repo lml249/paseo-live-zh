@@ -1,6 +1,7 @@
 {
   "id": "paseo-live-zh",
   "name": "Live Chinese Commentary",
+  "icon": "assets/icon.png",
   "description": "Translates and summarizes recent Paseo agent steps into plain Chinese in real time via any OpenAI-compatible API.",
   "translations": {
     "zh-CN": {
