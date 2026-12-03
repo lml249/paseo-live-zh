@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type {
   AgentSummary,
   AgentSummaryPayload,
@@ -8,6 +8,8 @@ import type {
 import { DEFAULT_LIVE_ZH_SETTINGS, type LiveZhSettingsValues } from "../shared/settings";
 import { summarizeTimelineWithLlm } from "./llm";
 import { extractRecentTimeline } from "./timeline";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 interface TrackedAgentMeta {
   agentId: string;
@@ -26,6 +28,7 @@ export interface AgentRecord {
   queuedForce: boolean;
   pollTimer?: ReturnType<typeof setInterval>;
   settleTimer?: ReturnType<typeof setTimeout>;
+  settlePhase?: "live" | "turn_end";
   pendingPermission: string | null;
   lastActivityAt: number;
   localTouchedAt: number;
@@ -78,9 +81,15 @@ export class LiveZhService {
     const prevInterval = this.settings.pollIntervalSec;
     const prevLive = this.settings.liveFollow;
     const prevEnabled = this.settings.enabled;
+    const prevTurnEnd = this.settings.summarizeOnTurnEnd;
     this.settings = next;
 
-    if (prevInterval !== next.pollIntervalSec || prevLive !== next.liveFollow || prevEnabled !== next.enabled) {
+    if (
+      prevInterval !== next.pollIntervalSec ||
+      prevLive !== next.liveFollow ||
+      prevEnabled !== next.enabled ||
+      prevTurnEnd !== next.summarizeOnTurnEnd
+    ) {
       this.reconcilePollTimers();
     }
     this.broadcastAllWorkspaces();
@@ -109,9 +118,10 @@ export class LiveZhService {
     this.stopped = true;
     for (const rec of this.records.values()) {
       if (rec.pollTimer) clearInterval(rec.pollTimer);
-      if (rec.settleTimer) clearTimeout(rec.settleTimer);
+      this.clearSettleTimer(rec);
       rec.pollTimer = undefined;
-      rec.settleTimer = undefined;
+      rec.queuedPhase = null;
+      rec.queuedForce = false;
     }
     this.subscribers.clear();
     this.agentSubscribers.clear();
@@ -207,7 +217,14 @@ export class LiveZhService {
           );
           if (agent.status === "running") {
             this.startPolling(agent.id);
-            if (!rec.summary.updatedAt && !rec.inFlight && this.settings.enabled && !this.paused && isConfigured(this.settings)) {
+            if (
+              !rec.summary.updatedAt &&
+              !rec.inFlight &&
+              this.settings.enabled &&
+              this.settings.liveFollow &&
+              !this.paused &&
+              isConfigured(this.settings)
+            ) {
               void this.summarizeAgent(agent.id, "live", false, paseo);
             }
           } else {
@@ -272,7 +289,14 @@ export class LiveZhService {
       });
       if (agent.status === "running") {
         this.startPolling(agent.id);
-        if (!rec.summary.updatedAt && !rec.inFlight && this.settings.enabled && !this.paused && isConfigured(this.settings)) {
+        if (
+          !rec.summary.updatedAt &&
+          !rec.inFlight &&
+          this.settings.enabled &&
+          this.settings.liveFollow &&
+          !this.paused &&
+          isConfigured(this.settings)
+        ) {
           void this.summarizeAgent(agent.id, "live", false, paseo);
         }
       } else {
@@ -411,17 +435,19 @@ export class LiveZhService {
     });
     rec.summary.agentStatus = "running";
     rec.summary.error = null;
-    if (rec.settleTimer) {
-      clearTimeout(rec.settleTimer);
-      rec.settleTimer = undefined;
-    }
+    this.clearSettleTimer(rec);
     this.startPolling(agent.id);
     this.broadcastAgentAndWorkspace(agent.id, rec.summary.workspaceId);
 
     // Kick an initial live check after 2.5s so the user sees progress quickly
     if (this.settings.enabled && this.settings.liveFollow && !this.paused && isConfigured(this.settings)) {
+      rec.settlePhase = "live";
       rec.settleTimer = setTimeout(() => {
         rec.settleTimer = undefined;
+        rec.settlePhase = undefined;
+        if (this.stopped || !this.settings.enabled || !this.settings.liveFollow || this.paused) {
+          return;
+        }
         void this.summarizeAgent(agent.id, "live", false, paseo);
       }, 2_500);
     }
@@ -445,10 +471,7 @@ export class LiveZhService {
     rec.summary.agentStatus = outcomeKind === "failed" ? "error" : "idle";
     rec.pendingPermission = null;
     this.stopPolling(agent.id);
-    if (rec.settleTimer) {
-      clearTimeout(rec.settleTimer);
-      rec.settleTimer = undefined;
-    }
+    this.clearSettleTimer(rec);
     this.broadcastAgentAndWorkspace(agent.id, rec.summary.workspaceId);
 
     if (
@@ -457,8 +480,13 @@ export class LiveZhService {
       !this.paused &&
       isConfigured(this.settings)
     ) {
+      rec.settlePhase = "turn_end";
       rec.settleTimer = setTimeout(() => {
         rec.settleTimer = undefined;
+        rec.settlePhase = undefined;
+        if (this.stopped || !this.settings.enabled || !this.settings.summarizeOnTurnEnd || this.paused) {
+          return;
+        }
         void this.summarizeAgent(agent.id, "turn_end", true, paseo);
       }, 450);
     }
@@ -506,7 +534,7 @@ export class LiveZhService {
     if (!rec) return;
     const workspaceId = rec.summary.workspaceId;
     this.stopPolling(agentId);
-    if (rec.settleTimer) clearTimeout(rec.settleTimer);
+    this.clearSettleTimer(rec);
     this.records.delete(agentId);
     this.broadcastAgentAndWorkspace(agentId, workspaceId);
   }
@@ -537,10 +565,47 @@ export class LiveZhService {
     rec.pollTimer = undefined;
   }
 
+  private clearSettleTimer(rec: AgentRecord): void {
+    if (rec.settleTimer) {
+      clearTimeout(rec.settleTimer);
+      rec.settleTimer = undefined;
+    }
+    rec.settlePhase = undefined;
+  }
+
   private reconcilePollTimers(): void {
+    const autoDisabled = !this.settings.enabled || this.paused;
     for (const [agentId, rec] of this.records.entries()) {
       this.stopPolling(agentId);
-      if (rec.summary.agentStatus === "running" && this.settings.enabled && this.settings.liveFollow && !this.paused) {
+      if (autoDisabled) {
+        this.clearSettleTimer(rec);
+        if (rec.queuedPhase && rec.queuedPhase !== "manual") {
+          rec.queuedPhase = null;
+          rec.queuedForce = false;
+        }
+        continue;
+      }
+
+      if (!this.settings.liveFollow) {
+        if (rec.settlePhase === "live") {
+          this.clearSettleTimer(rec);
+        }
+        if (rec.queuedPhase === "live" && !rec.pendingPermission) {
+          rec.queuedPhase = null;
+          rec.queuedForce = false;
+        }
+      }
+      if (!this.settings.summarizeOnTurnEnd) {
+        if (rec.settlePhase === "turn_end") {
+          this.clearSettleTimer(rec);
+        }
+        if (rec.queuedPhase === "turn_end") {
+          rec.queuedPhase = null;
+          rec.queuedForce = false;
+        }
+      }
+
+      if (rec.summary.agentStatus === "running" && this.settings.liveFollow) {
         this.startPolling(agentId);
       }
     }
@@ -583,6 +648,12 @@ export class LiveZhService {
     if (this.stopped) return;
     const rec = this.records.get(agentId);
     if (!rec) return;
+
+    if (phase !== "manual") {
+      if (!this.settings.enabled || this.paused) return;
+      if (phase === "live" && !this.settings.liveFollow && !rec.pendingPermission) return;
+      if (phase === "turn_end" && !this.settings.summarizeOnTurnEnd) return;
+    }
 
     if (!isConfigured(this.settings)) {
       rec.summary.state = "unconfigured";
@@ -639,9 +710,16 @@ export class LiveZhService {
         return;
       }
 
-      if (!force && this.settings.skipPureChinese && extracted.mostlyChinese && !rec.pendingPermission) {
+      if (phase !== "manual" && this.settings.skipPureChinese && extracted.mostlyChinese && !rec.pendingPermission) {
         rec.lastFingerprint = extracted.fingerprint;
         return;
+      }
+
+      if (this.stopped) return;
+      if (phase !== "manual") {
+        if (!this.settings.enabled || this.paused) return;
+        if (phase === "live" && !this.settings.liveFollow && !rec.pendingPermission) return;
+        if (phase === "turn_end" && !this.settings.summarizeOnTurnEnd) return;
       }
 
       rec.summary.state = "summarizing";
@@ -702,7 +780,15 @@ export class LiveZhService {
       rec.queuedPhase = null;
       rec.queuedForce = false;
       if (nextPhase && !this.stopped) {
-        void this.summarizeAgent(agentId, nextPhase, nextForce, paseo);
+        const canRunNext =
+          nextPhase === "manual" ||
+          (this.settings.enabled &&
+            !this.paused &&
+            (nextPhase !== "live" || this.settings.liveFollow || Boolean(rec.pendingPermission)) &&
+            (nextPhase !== "turn_end" || this.settings.summarizeOnTurnEnd));
+        if (canRunNext) {
+          void this.summarizeAgent(agentId, nextPhase, nextForce, paseo);
+        }
       }
     }
   }

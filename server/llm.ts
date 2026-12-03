@@ -88,6 +88,16 @@ function clipHeadline(text: string): string {
   return cleaned.length <= 24 ? cleaned : `${cleaned.slice(0, 23)}…`;
 }
 
+function redactSecrets(text: unknown, apiKey: string): string {
+  let out = typeof text === "string" ? text : String(text ?? "");
+  const trimmedKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (trimmedKey) {
+    out = out.split(trimmedKey).join("[REDACTED]");
+  }
+  out = out.replace(/Bearer\s+[^\s"',;)}]+/gi, "Bearer [REDACTED]");
+  return out;
+}
+
 async function postChatCompletion(options: {
   baseUrl: string;
   apiKey: string;
@@ -115,47 +125,108 @@ async function postChatCompletion(options: {
     };
     if (includeThinkingFlag) body.thinking = { type: "disabled" };
 
-    const timeoutSignal = AbortSignal.timeout(25_000);
-    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-    const started = Date.now();
-    const response = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(body), signal });
-    const latencyMs = Date.now() - started;
-    const rawText = await response.text();
-    return { response, rawText, latencyMs };
-  };
-
-  const wantThinkingOff = options.disableThinking && !unsupportedThinkingHosts.has(hostKey);
-  let attempt = await runRequest(wantThinkingOff);
-
-  if (
-    !attempt.response.ok &&
-    attempt.response.status === 400 &&
-    wantThinkingOff &&
-    /thinking|unknown|unrecognized|extra|invalid/i.test(attempt.rawText)
-  ) {
-    unsupportedThinkingHosts.add(hostKey);
-    attempt = await runRequest(false);
-  }
-
-  if (!attempt.response.ok) {
-    let detail = attempt.rawText.slice(0, 260);
-    try {
-      const errJson = JSON.parse(attempt.rawText) as { error?: { message?: string } | string };
-      if (typeof errJson.error === "string") detail = errJson.error;
-      else if (errJson.error?.message) detail = errJson.error.message;
-    } catch {
-      // keep snippet
+    const controller = new AbortController();
+    let timedOut = false;
+    const abortWithReason = (reason?: unknown) => {
+      if (reason !== undefined) {
+        (controller.abort as (reason?: unknown) => void).call(controller, reason);
+      } else {
+        controller.abort();
+      }
+    };
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 25_000);
+    const onAbort = () => abortWithReason((options.signal as { reason?: unknown } | undefined)?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
-    throw new Error(`HTTP ${attempt.response.status}: ${detail}`);
-  }
 
-  const parsed = JSON.parse(attempt.rawText) as {
-    choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+    const started = Date.now();
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - started;
+      const rawText = await response.text();
+      return { response, rawText, latencyMs };
+    } catch (error) {
+      if (timedOut && !options.signal?.aborted) {
+        throw new Error("Request timed out after 25s");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
   };
-  const msg = parsed.choices?.[0]?.message;
-  const content = (msg?.content ?? "").trim() || (msg?.reasoning_content ?? "").trim();
-  if (!content) throw new Error("模型返回了空内容");
-  return { content, latencyMs: attempt.latencyMs };
+
+  try {
+    const wantThinkingOff = options.disableThinking && !unsupportedThinkingHosts.has(hostKey);
+    let attempt = await runRequest(wantThinkingOff);
+
+    if (
+      !attempt.response.ok &&
+      attempt.response.status === 400 &&
+      wantThinkingOff &&
+      /thinking|unknown|unrecognized|extra|invalid/i.test(attempt.rawText)
+    ) {
+      unsupportedThinkingHosts.add(hostKey);
+      attempt = await runRequest(false);
+    }
+
+    if (!attempt.response.ok) {
+      let rawDetail = attempt.rawText;
+      try {
+        const errJson = JSON.parse(attempt.rawText) as { error?: { message?: unknown } | unknown };
+        if (typeof errJson.error === "string") {
+          rawDetail = errJson.error;
+        } else if (
+          errJson.error &&
+          typeof errJson.error === "object" &&
+          typeof (errJson.error as { message?: unknown }).message === "string"
+        ) {
+          rawDetail = (errJson.error as { message: string }).message;
+        }
+      } catch {
+        // keep raw snippet
+      }
+      const detail = redactSecrets(rawDetail, options.apiKey).slice(0, 260);
+      throw new Error(`HTTP ${attempt.response.status}: ${detail}`);
+    }
+
+    let parsed: {
+      choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+    };
+    try {
+      parsed = JSON.parse(attempt.rawText) as {
+        choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+      };
+    } catch (error) {
+      const parseMsg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Invalid JSON response from model endpoint: ${redactSecrets(parseMsg, options.apiKey)}`);
+    }
+
+    const msg = parsed.choices?.[0]?.message;
+    const content = (msg?.content ?? "").trim() || (msg?.reasoning_content ?? "").trim();
+    if (!content) throw new Error("模型返回了空内容");
+    return { content, latencyMs: attempt.latencyMs };
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const safeMsg = redactSecrets(rawMsg, options.apiKey);
+    if (error instanceof Error && error.message === safeMsg) {
+      throw error;
+    }
+    throw new Error(safeMsg);
+  }
 }
 
 export async function summarizeTimelineWithLlm(options: {
@@ -258,7 +329,8 @@ export async function testLlmConnection(options: {
     const reply = obj && typeof obj.reply === "string" ? obj.reply : content.slice(0, 60);
     return { ok: true, latencyMs, message: `连接成功（${latencyMs}ms）：${reply}` };
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const msg = redactSecrets(rawMsg, options.apiKey);
     return { ok: false, latencyMs: Date.now() - started, message: `连接失败：${msg}` };
   }
 }

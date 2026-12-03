@@ -2,10 +2,16 @@
   "name": "paseo-live-zh",
   "private": true,
   "version": "0.0.0",
+  "description": "Translates and summarizes recent Paseo agent steps into plain Chinese in real time via any OpenAI-compatible API.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lml249/paseo-live-zh.git"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
+    "assets/",
     "index.client.ts",
     "index.client.tsx",
     "index.server.ts",

@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import type { AgentTimelineItem, ToolCallDetail, ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+type AgentTimelinePage = Awaited<
+  ReturnType<ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>["timeline"]["refetch"]>
+>;
+type AgentTimelineItem = AgentTimelinePage["entries"][number]["item"];
+type ToolCallTimelineItem = Extract<AgentTimelineItem, { type: "tool_call" }>;
+type ToolCallDetail = ToolCallTimelineItem["detail"];
 
 export interface ExtractedTimeline {
   fingerprint: string;
